@@ -1,0 +1,140 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function signedIn() { return request.auth != null; }
+    function me() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function isAdmin() { return signedIn() && me().role == 'admin'; }
+    function isActive() { return signedIn() && me().status == 'active'; }
+    function hasRole(r) { return isActive() && me().role == r; }
+
+    // ---------- users ----------
+    match /users/{uid} {
+      // Cleaner profiles are publicly listable (Find Cleaners); this exposes
+      // profile fields only — no private data is stored on user docs beyond
+      // phone/email, which are part of the marketplace contact model.
+      allow read: if true;
+
+      // Public registration: only cleaner/employer, only for yourself, always active.
+      allow create: if signedIn()
+        && request.auth.uid == uid
+        && request.resource.data.role in ['cleaner', 'employer']
+        && request.resource.data.status == 'active'
+        && request.resource.data.uid == uid;
+
+      // Owners can edit profile fields but never role/status/email/uid.
+      // Admins can flip status (disable/restore) but not grant roles.
+      allow update: if
+        (signedIn() && request.auth.uid == uid
+          && !request.resource.data.diff(resource.data).affectedKeys()
+              .hasAny(['role', 'status', 'uid', 'email', 'createdAt']))
+        || (isAdmin()
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status']));
+
+      allow delete: if false;
+    }
+
+    // ---------- jobs ----------
+    match /jobs/{jobId} {
+      // Open jobs are public; drafts and lifecycle states are visible to the
+      // owner, the assigned cleaner, and admins. (Field-level hiding of the
+      // address is a UI concern; documented limitation in docs/SECURITY.md.)
+      allow read: if resource.data.status == 'open'
+        || (signedIn() && (request.auth.uid == resource.data.employerId
+                        || request.auth.uid == resource.data.assignedCleanerId))
+        || isAdmin();
+
+      allow create: if hasRole('employer')
+        && request.resource.data.employerId == request.auth.uid
+        && request.resource.data.status in ['draft', 'open']
+        && request.resource.data.assignedCleanerId == null
+        && request.resource.data.applicantCount == 0
+        && request.resource.data.hourlyRate is number
+        && request.resource.data.hourlyRate >= 30
+        && request.resource.data.hourlyRate <= 65;
+
+      allow update: if
+        // Employer manages their own job.
+        (hasRole('employer') && resource.data.employerId == request.auth.uid
+          && request.resource.data.employerId == resource.data.employerId)
+        // Assigned cleaner may only move status forward through the work states.
+        || (hasRole('cleaner') && resource.data.assignedCleanerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && ((resource.data.status == 'assigned' && request.resource.data.status == 'in_progress')
+           || (resource.data.status == 'in_progress' && request.resource.data.status == 'awaiting_confirmation')))
+        // Cleaners applying: transaction bumps applicantCount on open jobs.
+        || (hasRole('cleaner') && resource.data.status == 'open'
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['applicantCount']))
+        // Admin may cancel inappropriate jobs.
+        || (isAdmin() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status == 'cancelled');
+
+      allow delete: if false;
+    }
+
+    // ---------- applications ----------
+    match /applications/{appId} {
+      allow read: if isAdmin()
+        || (signedIn() && (request.auth.uid == resource.data.cleanerId
+                        || request.auth.uid == resource.data.employerId));
+
+      // Only active cleaners, only for themselves, only 'submitted'.
+      allow create: if hasRole('cleaner')
+        && request.resource.data.cleanerId == request.auth.uid
+        && request.resource.data.status == 'submitted'
+        && get(/databases/$(database)/documents/jobs/$(request.resource.data.jobId)).data.status == 'open'
+        && get(/databases/$(database)/documents/jobs/$(request.resource.data.jobId)).data.employerId
+             == request.resource.data.employerId;
+
+      allow update: if
+        // Cleaner may withdraw their own active application.
+        (hasRole('cleaner') && resource.data.cleanerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status == 'withdrawn'
+          && resource.data.status in ['submitted', 'under_review', 'shortlisted'])
+        // Employer manages applications for their own jobs.
+        || (hasRole('employer') && resource.data.employerId == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status'])
+          && request.resource.data.status in ['under_review', 'shortlisted', 'accepted', 'rejected']);
+
+      allow delete: if false;
+    }
+
+    // ---------- notifications ----------
+    match /notifications/{id} {
+      allow read: if signedIn() && request.auth.uid == resource.data.userId;
+      // Any active user can create a notification for another user as a side
+      // effect of marketplace actions (documented limitation: spoofable without
+      // a trusted backend; contains no privileged data).
+      allow create: if isActive() && request.resource.data.read == false;
+      allow update: if signedIn() && request.auth.uid == resource.data.userId
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['read']);
+      allow delete: if signedIn() && request.auth.uid == resource.data.userId;
+    }
+
+    // ---------- savedJobs ----------
+    match /savedJobs/{id} {
+      allow read, delete: if signedIn() && request.auth.uid == resource.data.cleanerId;
+      allow create: if hasRole('cleaner') && request.resource.data.cleanerId == request.auth.uid
+        && id == request.auth.uid + '_' + request.resource.data.jobId;
+      allow update: if false;
+    }
+
+    // ---------- simulatedTransactions ----------
+    match /simulatedTransactions/{id} {
+      allow read: if isAdmin()
+        || (signedIn() && (request.auth.uid == resource.data.employerId
+                        || request.auth.uid == resource.data.cleanerId));
+      allow create: if isActive()
+        && request.resource.data.simulated == true
+        && request.resource.data.status == 'simulated';
+      allow update, delete: if false;
+    }
+
+    // ---------- platformSettings ----------
+    match /platformSettings/{id} {
+      allow read: if true;
+      allow write: if isAdmin();
+    }
+  }
+}
