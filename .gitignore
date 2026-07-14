@@ -26,3 +26,6 @@ dist-ssr
 # local env
 .env.local
 .env
+
+# firebase deploy cache
+.firebase/
