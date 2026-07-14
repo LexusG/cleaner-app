@@ -29,3 +29,6 @@ dist-ssr
 
 # firebase deploy cache
 .firebase/
+
+# local-only notes (never commit)
+local-notes/
